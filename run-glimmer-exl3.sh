@@ -22,6 +22,8 @@
 #   EXL3_KV_BITS      (default 4)
 #   EXL3_TREE_N       (default 16)
 #   EXL3_CHUNK        (default 512)
+#   EXL3_LORA         (optional PEFT LoRA adapter directory)
+#   EXL3_LORA_SCALE   (default 1.0)
 #   LLAMA_HOST        (default 127.0.0.1)
 #   LLAMA_PORT        (default 8080)
 #   EXL3_MODEL, EXL3_DRAFTER
@@ -56,6 +58,11 @@ export EXL3_GEMV_SPLITK_WARPS="${EXL3_GEMV_SPLITK_WARPS:-8}"
 export EXL3_GRAPHS="${EXL3_GRAPHS:-0}"
 export EXL3_DFLASH2_HOST_CB="${EXL3_DFLASH2_HOST_CB:-1}"
 
+LORA_ARGS=()
+if [[ -n "${EXL3_LORA:-}" ]]; then
+  LORA_ARGS+=(--lora "$EXL3_LORA" --lora_scale "${EXL3_LORA_SCALE:-1.0}")
+fi
+
 exec "$PYTHON" "$ROOT/server/exl3-server.py" \
   -m "${EXL3_MODEL:-$M/Muse-Glimmer-1.5-30B-exl3-SC-$QUANT}" \
   -dm "${EXL3_DRAFTER:-$M/Muse-Glimmer-1.5-30B-assistant-exl3-$DRAFT_Q}" \
@@ -65,6 +72,7 @@ exec "$PYTHON" "$ROOT/server/exl3-server.py" \
   -chunk_size "${EXL3_CHUNK:-512}" \
   --tree_n "${EXL3_TREE_N:-16}" \
   --sparse_head "$SDH" \
+  "${LORA_ARGS[@]}" \
   --host "${LLAMA_HOST:-127.0.0.1}" \
   --port "${LLAMA_PORT:-8080}" \
   "$@"

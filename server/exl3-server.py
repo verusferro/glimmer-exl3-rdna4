@@ -25,6 +25,7 @@ from pydantic import BaseModel
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from exllamav3 import Cache, CacheLayer_quant, Config, Model, Tokenizer
+from exllamav3.model.lora import LoRA
 from exl3_tree import TreeSpecRunner
 
 app = FastAPI(title="ExLlamaV3 DFlash-2 Tree OpenAI-Compatible Server")
@@ -62,6 +63,11 @@ def _prepare_request(req: ChatRequest, tokenizer: Tokenizer):
         tools=req.tools,
         enable_thinking=bool(enable_thinking),
     )
+    if not enable_thinking:
+        tail = tokenizer.decode(prompt_ids[0, -3:], decode_special_tokens=True)
+        if tail.endswith("<|start|>assistant"):
+            prefix = tokenizer.encode(" to=user<|message|>", encode_special_tokens=True)
+            prompt_ids = torch.cat([prompt_ids, prefix], dim=-1)
     max_new = int(req.max_completion_tokens or req.max_tokens or 4096)
     temp = 1.0 if req.temperature is None else float(req.temperature)
     top_p = 0.95 if req.top_p is None else float(req.top_p)
@@ -103,6 +109,15 @@ def _gpu_worker(args, ready_event: threading.Event, init_error: list):
             model.load(progressbar=False, max_chunk_size=args.chunk_size)
             draft_model.load(progressbar=False, max_chunk_size=args.chunk_size)
 
+            lora_obj = None
+            if args.lora:
+                lora_obj = LoRA.from_directory(model, args.lora, lora_scaling=args.lora_scale)
+                print(
+                    f"[exl3-server] Loaded PEFT LoRA: {args.lora} "
+                    f"(r={lora_obj.lora_r}, alpha={lora_obj.lora_alpha}, scale={args.lora_scale})",
+                    flush=True,
+                )
+
             runner = TreeSpecRunner(
                 model=model,
                 cache=cache,
@@ -137,6 +152,7 @@ def _gpu_worker(args, ready_event: threading.Event, init_error: list):
         STATE["model_name"] = args.model_name
         STATE["tree_n"] = args.tree_n
         STATE["ctx"] = args.cache_size
+        STATE["lora"] = lora_obj
         STATE["created"] = int(time.time())
         ready_event.set()
     except Exception as exc:
@@ -298,6 +314,8 @@ def main():
     parser.add_argument("-chunk_size", "--chunk_size", type=int, default=512, help="Prefill chunk size")
     parser.add_argument("--tree_n", type=int, default=16, help="SPEC_TREE_N tree nodes (default 16)")
     parser.add_argument("--sparse_head", type=int, default=0, help="Dynamic SparseHead capacity for DFlash-2 (0=off, e.g. 8192)")
+    parser.add_argument("--lora", default=None, help="Optional PEFT LoRA adapter directory (adapter_config.json + adapter_model.safetensors)")
+    parser.add_argument("--lora_scale", type=float, default=1.0, help="LoRA scaling multiplier (default 1.0)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--model_name", default="muse-glimmer-1.5-30b-exl3-sc-3.5bpw")
