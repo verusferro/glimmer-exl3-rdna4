@@ -1,0 +1,6 @@
+exllamav3/
+models/
+*.so
+__pycache__/
+*.pyc
+.venv*/

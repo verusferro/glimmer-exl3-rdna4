@@ -1,0 +1,1190 @@
+diff --git a/exllamav3/architecture/dflash2.py b/exllamav3/architecture/dflash2.py
+index 4b61322..2226988 100644
+--- a/exllamav3/architecture/dflash2.py
++++ b/exllamav3/architecture/dflash2.py
+@@ -431,6 +431,56 @@ class DFlash2Model(Model):
+         return out
+ 
+ 
++    def sample_lattice_from_state(self, state: torch.Tensor, params: dict) -> tuple[torch.Tensor, int]:
++        """Return full DFlash-2 lattice [rows, K + K*K] float32 (bsz=1) for tree speculation."""
++        target = self.attached_model()
++        dev = self.selector.device
++        anchor = get_for_device(params, "dflash2_anchor_ids", dev)[:, -1]
++        cap = self.config.final_logit_softcapping or 0.0
++        after = getattr(self.config, "selector_softcap_mode", "before_correction") == "after_correction"
++        raw = after or cap > 0.0
++        topk_cap = 0.0 if after else cap
++        post_cap = cap if after else 0.0
++        lm = target.modules[target.logit_layer_idx] if getattr(target, "modules", None) else None
++        raw_unscaled = getattr(lm, "pre_scale", 1.0) != 1.0
++        if raw_unscaled:
++            raw = True
++            head_params = {"head_raw_logits": True, "head_raw_unscaled": True}
++        else:
++            head_params = {"head_raw_logits": True} if raw else {}
++        vocab_size = getattr(target.config, "unpadded_vocab_size", None) or target.config.vocab_size
++        sh = getattr(lm, "sparse_head", None)
++        flag = params.get("sparse_head") if sh is not None else None
++        if flag is True and sh.ready and sh.n_active >= self.selector.top_k:
++            unary, cands = sh.topk(
++                lm.prepare_for_device(state[:, 1:].half().contiguous(), params), self.selector.top_k,
++                scale = self.config.output_multiplier, softcap = topk_cap,
++                head_softcap = not raw, head_pre_scale = not raw_unscaled, vocab_size = vocab_size,
++            )
++            if cands.shape[-1] == self.selector.top_k:
++                return self.selector.build_lattice_from_candidates(
++                    to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
++                    post_softcap = post_cap,
++                )
++        lm_params = dict(params, **head_params) if raw else params
++        # Only rows 1..end are needed for the lattice (row 0 is the anchor)!
++        logits = lm.prepare_for_device(state[:, 1:].half().contiguous(), lm_params)
++        logits = lm.forward(logits, lm_params)
++        if flag == "probe" and sh is not None:
++            full_ids = torch.argmax(logits[:, :, :vocab_size], dim = -1)
++            sparse_ids, _ = sh.argmax(lm.prepare_for_device(state[:, 1:].half().contiguous(), params))
++            sh.record_probe(full_ids, sparse_ids)
++        return self.selector.build_lattice(
++            to_device(state[:, 1:], dev),
++            to_device(logits, dev),
++            anchor,
++            vocab_size = vocab_size,
++            scale = self.config.output_multiplier,
++            softcap = topk_cap,
++            post_softcap = post_cap,
++        )
++
++
+     @staticmethod
+     def _cap_conf(confidence: torch.Tensor | None, cap: float) -> torch.Tensor | None:
+         # The winning scores in the trained (softcapped) scale when the walk ran on uncapped logits
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index 90485df..8e9a7f6 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -408,6 +408,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.def("dflash2_dynconv", &dflash2_dynconv, "dflash2_dynconv");
+     m.def("dflash2_selector_walk", &dflash2_selector_walk, "dflash2_selector_walk");
+     m.def("dflash2_topk", &dflash2_topk, "dflash2_topk");
++    m.def("dflash2_build_lattice", &dflash2_build_lattice, "dflash2_build_lattice");
+     m.def("cache_rotate", &cache_rotate, "cache_rotate");
+     m.def("dspark_write_rows", &dspark_write_rows, "dspark_write_rows");
+     m.def("paged_kv_cache_update", &paged_kv_cache_update, "paged_kv_cache_update");
+diff --git a/exllamav3/exllamav3_ext/dflash2.cu b/exllamav3/exllamav3_ext/dflash2.cu
+index 0d8020d..9d473f7 100644
+--- a/exllamav3/exllamav3_ext/dflash2.cu
++++ b/exllamav3/exllamav3_ext/dflash2.cu
+@@ -550,3 +550,159 @@ void dflash2_topk
+     #undef LAUNCH
+     cuda_check(cudaPeekAtLastError());
+ }
++
++
++// Fused DFlash2 full selector lattice builder (bsz=1, for SPEC_TREE_N tree drafting):
++// Computes out[r, 0..k-1] = (float) cands[0, r, 0..k-1] and
++//          out[r, k + p*k + c] = unary[0, r, c] + <pred_cb[pred_id(r, p)] * gate[0, r], succ_cb[cands[0, r, c]]>
++// (with optional post_softcap) in a single launch: one block per draft row, one thread per (p, c) pair.
++
++#define LATTICE_THREADS 256
++
++template <typename TG, typename TC>
++__global__ __launch_bounds__(LATTICE_THREADS)
++void dflash2_build_lattice_kernel
++(
++    const float* __restrict__ unary,        // [rows, k]
++    const int64_t* __restrict__ cands,      // [rows, k]
++    const TG* __restrict__ gate,            // [rows, rank]
++    const TC* __restrict__ pred_cb,         // [vocab, rank]
++    const TC* __restrict__ succ_cb,         // [vocab, rank]
++    const int64_t* __restrict__ anchor,     // [1]
++    const float post_softcap,
++    float* __restrict__ out,                // [rows, k + k*k]
++    const int k,
++    const int rank
++)
++{
++    extern __shared__ float smem[];
++    float* s_gate = smem;                   // [rank]
++    float* s_prev = s_gate + rank;          // [k * rank] (row 0 only uses [0..rank-1])
++    float* s_next = s_prev + k * rank;      // [k * rank]
++
++    const int r = blockIdx.x;
++    const int tid = threadIdx.x;
++
++    const TG* g_row = gate + (int64_t) r * rank;
++    for (int d = tid; d < rank; d += LATTICE_THREADS)
++        s_gate[d] = to_f(g_row[d]);
++    __syncthreads();
++
++    if (r == 0)
++    {
++        const int64_t a_id = anchor[0];
++        const TC* a_row = pred_cb + a_id * rank;
++        for (int d = tid; d < rank; d += LATTICE_THREADS)
++            s_prev[d] = to_f(a_row[d]) * s_gate[d];
++    }
++    else
++    {
++        const int64_t* prev_cands = cands + (int64_t) (r - 1) * k;
++        const int total = k * rank;
++        for (int idx = tid; idx < total; idx += LATTICE_THREADS)
++        {
++            const int p = idx / rank;
++            const int d = idx - p * rank;
++            s_prev[idx] = to_f(pred_cb[prev_cands[p] * rank + d]) * s_gate[d];
++        }
++    }
++
++    const int64_t* cur_cands = cands + (int64_t) r * k;
++    const int total = k * rank;
++    for (int idx = tid; idx < total; idx += LATTICE_THREADS)
++    {
++        const int c = idx / rank;
++        const int d = idx - c * rank;
++        s_next[idx] = to_f(succ_cb[cur_cands[c] * rank + d]);
++    }
++    __syncthreads();
++
++    const int kk = k * k;
++    const int stride_out = k + kk;
++    float* out_row = out + (int64_t) r * stride_out;
++    const float* u_row = unary + (int64_t) r * k;
++
++    for (int idx = tid; idx < kk; idx += LATTICE_THREADS)
++    {
++        const int p = idx / k;
++        const int c = idx - p * k;
++        const float4* a4 = reinterpret_cast<const float4*>(r == 0 ? s_prev : (s_prev + p * rank));
++        const float4* b4 = reinterpret_cast<const float4*>(s_next + c * rank);
++        const int n4 = rank >> 2;
++        float dot = 0.0f;
++        #pragma unroll 4
++        for (int i = 0; i < n4; ++i)
++        {
++            float4 av = a4[i];
++            float4 bv = b4[i];
++            dot += av.x * bv.x + av.y * bv.y + av.z * bv.z + av.w * bv.w;
++        }
++        float s = u_row[c] + dot;
++        if (post_softcap > 0.0f)
++            s = tanhf(s / post_softcap) * post_softcap;
++        out_row[k + idx] = s;
++        if (p == 0)
++            out_row[c] = (float) cur_cands[c];
++    }
++}
++
++void dflash2_build_lattice
++(
++    const at::Tensor& unary,
++    const at::Tensor& cands,
++    const at::Tensor& gate,
++    const at::Tensor& pred_cb,
++    const at::Tensor& succ_cb,
++    const at::Tensor& anchor,
++    double post_softcap,
++    at::Tensor& out
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(unary.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    TORCH_CHECK_DIM(unary, 3);
++    TORCH_CHECK_DIM(cands, 3);
++    TORCH_CHECK_DIM(gate, 3);
++    TORCH_CHECK_DIM(pred_cb, 2);
++    TORCH_CHECK_DIM(succ_cb, 2);
++    TORCH_CHECK_DIM(anchor, 1);
++    TORCH_CHECK_DIM(out, 2);
++    TORCH_CHECK_DTYPE(unary, kFloat);
++    TORCH_CHECK_DTYPE(cands, kLong);
++    TORCH_CHECK_DTYPE(anchor, kLong);
++    TORCH_CHECK_DTYPE(out, kFloat);
++    TORCH_CHECK(gate.dtype() == at::kHalf || gate.dtype() == at::kFloat, "dflash2_build_lattice: gate must be fp16 or fp32");
++    TORCH_CHECK(pred_cb.dtype() == succ_cb.dtype() && (pred_cb.dtype() == at::kHalf || pred_cb.dtype() == at::kBFloat16),
++                "dflash2_build_lattice: codebooks must both be fp16 or both bf16");
++    TORCH_CHECK(unary.is_contiguous() && cands.is_contiguous() && gate.is_contiguous() &&
++                pred_cb.is_contiguous() && succ_cb.is_contiguous() && anchor.is_contiguous() && out.is_contiguous(),
++                "dflash2_build_lattice: inputs must be contiguous");
++
++    const int bsz = unary.size(0);
++    const int rows = unary.size(1);
++    const int k = unary.size(2);
++    const int rank = gate.size(2);
++    TORCH_CHECK(bsz == 1, "dflash2_build_lattice: bsz must be 1");
++    TORCH_CHECK(rank % 4 == 0, "dflash2_build_lattice: rank must be divisible by 4");
++    TORCH_CHECK_SHAPES_FULL(unary, cands);
++    TORCH_CHECK(gate.size(0) == 1 && gate.size(1) == rows, "dflash2_build_lattice: gate shape mismatch");
++    TORCH_CHECK(pred_cb.size(1) == rank && succ_cb.sizes() == pred_cb.sizes(), "dflash2_build_lattice: codebook shape mismatch");
++    TORCH_CHECK(anchor.size(0) >= 1, "dflash2_build_lattice: anchor empty");
++    TORCH_CHECK(out.size(0) == rows && out.size(1) == k + k * k, "dflash2_build_lattice: out shape mismatch");
++    if (!rows) return;
++
++    const size_t smem = (size_t) (rank + 2 * k * rank) * sizeof(float);
++
++    #define LAUNCH(TG, TC) \
++        dflash2_build_lattice_kernel<TG, TC><<<rows, LATTICE_THREADS, smem, stream>>> \
++        ( \
++            (const float*) unary.data_ptr(), (const int64_t*) cands.data_ptr(), (const TG*) gate.data_ptr(), \
++            (const TC*) pred_cb.data_ptr(), (const TC*) succ_cb.data_ptr(), (const int64_t*) anchor.data_ptr(), \
++            (float) post_softcap, (float*) out.data_ptr(), k, rank \
++        );
++    if (gate.dtype() == at::kHalf) { if (pred_cb.dtype() == at::kHalf) { LAUNCH(half, half) } else { LAUNCH(half, __nv_bfloat16) } }
++    else                           { if (pred_cb.dtype() == at::kHalf) { LAUNCH(float, half) } else { LAUNCH(float, __nv_bfloat16) } }
++    #undef LAUNCH
++    cuda_check(cudaPeekAtLastError());
++}
+diff --git a/exllamav3/exllamav3_ext/dflash2.cuh b/exllamav3/exllamav3_ext/dflash2.cuh
+index 2263eec..db152a3 100644
+--- a/exllamav3/exllamav3_ext/dflash2.cuh
++++ b/exllamav3/exllamav3_ext/dflash2.cuh
+@@ -33,3 +33,15 @@ void dflash2_topk
+     at::Tensor& values,
+     at::Tensor& indices
+ );
++
++void dflash2_build_lattice
++(
++    const at::Tensor& unary,
++    const at::Tensor& cands,
++    const at::Tensor& gate,
++    const at::Tensor& pred_cb,
++    const at::Tensor& succ_cb,
++    const at::Tensor& anchor,
++    double post_softcap,
++    at::Tensor& out
++);
+diff --git a/exllamav3/exllamav3_ext/libtorch/attention.cpp b/exllamav3/exllamav3_ext/libtorch/attention.cpp
+index 4a057e1..d56ab7d 100644
+--- a/exllamav3/exllamav3_ext/libtorch/attention.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/attention.cpp
+@@ -405,7 +405,7 @@ void BC_Attention::configure_slot
+     c10::optional<at::Tensor> yp
+ )
+ {
+-    TORCH_CHECK(regime == 0 || (qsa && regime == 1) || (kv_conv && regime < MAX_REGIMES) || (!kv_conv && regime == 2), "BC_Attention: bad regime for this module");
++    TORCH_CHECK(regime == 0 || (qsa && regime == 1) || (kv_conv && regime < MAX_REGIMES) || (!kv_conv && (regime == 2 || regime == 3)), "BC_Attention: bad regime for this module");
+     Slot& s = slot(bsz, q_len, regime);
+     int R = bsz * q_len;
+ 
+@@ -820,7 +820,9 @@ void BC_Attention::run_gr
+     const c10::optional<at::Tensor>& conv_slots,
+     const c10::optional<at::Tensor>& clip_positions,
+     bool active_lora,
+-    Graph* graph
++    Graph* graph,
++    const c10::optional<at::Tensor>& tree_mask,
++    const c10::optional<at::Tensor>& tree_depths
+ )
+ {
+     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+@@ -1455,6 +1457,12 @@ void BC_Attention::run_gr
+             args.push_back((void*) s.rel_st.data_ptr());
+             args.push_back((void*) rel_bank.data_ptr());
+         }
++        else if (regime == 3)
++        {
++            TORCH_CHECK(tree_mask.has_value() && tree_depths.has_value(), "BC_Attention: regime 3 requires tree_mask and tree_depths");
++            args.push_back((void*) tree_mask.value().data_ptr());
++            args.push_back((void*) tree_depths.value().data_ptr());
++        }
+         // Launched at the split cap so the captured grid never changes; splits at or above the
+         // live count exit without storing
+         s.k_split->launch(s.programs, s.splits_cap, 1, args, stream);
+@@ -1540,7 +1548,9 @@ void BC_Attention::run
+     const c10::optional<at::Tensor>& conv_state,
+     const c10::optional<at::Tensor>& conv_slots,
+     const c10::optional<at::Tensor>& clip_positions,
+-    bool use_lora
++    bool use_lora,
++    const c10::optional<at::Tensor>& tree_mask,
++    const c10::optional<at::Tensor>& tree_depths
+ )
+ {
+     py::gil_scoped_release release;
+@@ -1550,7 +1560,7 @@ void BC_Attention::run
+     Slot& s = slot(bsz, q_len, regime);
+     TORCH_CHECK(s.configured, "BC_Attention: slot not configured");
+     TORCH_CHECK(x.is_contiguous() && y.is_contiguous(), "BC_Attention: x and y must be contiguous");
+-    TORCH_CHECK(regime == 0 || qsa || kv_conv || regime == 2, "BC_Attention: regime without a QSA indexer or convolutions");
++    TORCH_CHECK(regime == 0 || regime == 3 || qsa || kv_conv || regime == 2, "BC_Attention: regime without a QSA indexer or convolutions");
+     TORCH_CHECK(!hot || bsz <= hot_vbt.size(0), "BC_Attention: batch exceeds hot block table rows");
+     TORCH_CHECK(xk.has_value() == xv.has_value() && (!xk || (xk.value().is_contiguous() && xv.value().is_contiguous())),
+                 "BC_Attention: xk and xv come together, contiguous");
+@@ -1576,12 +1586,12 @@ void BC_Attention::run
+ 
+     // First run per slot executes eagerly (GEMM autotune, kernel warmup); the second run is
+     // captured, then launched below like every later run, with only the I/O pointers patched.
+-    // A disabled graph runs the same C++ path eagerly every time
+-    if (s.runs[gi] == 0 || g->disabled)
++    // A disabled graph (or tree regime 3) runs the same C++ path eagerly every time
++    if (s.runs[gi] == 0 || g->disabled || regime == 3)
+     {
+         run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, inv_freq_override, regime, t_total,
+-               xk, xv, conv_state, conv_slots, clip_positions, active_lora, nullptr);
+-        s.runs[gi] = 1;
++               xk, xv, conv_state, conv_slots, clip_positions, active_lora, nullptr, tree_mask, tree_depths);
++        if (regime != 3) s.runs[gi] = 1;
+         return;
+     }
+ 
+diff --git a/exllamav3/exllamav3_ext/libtorch/attention.h b/exllamav3/exllamav3_ext/libtorch/attention.h
+index d8e10a9..222fe49 100644
+--- a/exllamav3/exllamav3_ext/libtorch/attention.h
++++ b/exllamav3/exllamav3_ext/libtorch/attention.h
+@@ -44,7 +44,7 @@ struct BC_Attention
+ {
+     static constexpr int MAX_BSZ = 32;
+     static constexpr int MAX_QLEN = 16;
+-    static constexpr int MAX_REGIMES = 3;   // QSA: dense / sparse; kv_conv: the three conv modes
++    static constexpr int MAX_REGIMES = 4;   // QSA: dense / sparse; kv_conv: 0..2; tree_mask: 3
+ 
+     // Model config. hidden_size_padded > hidden_size when the model dim is not a multiple of
+     // the EXL3 tile alignment (gpt-oss): the projections' K/N pad to 128 and the graph stages
+@@ -541,7 +541,9 @@ struct BC_Attention
+         const c10::optional<at::Tensor>& conv_state,
+         const c10::optional<at::Tensor>& conv_slots,
+         const c10::optional<at::Tensor>& clip_positions,
+-        bool use_lora = true
++        bool use_lora = true,
++        const c10::optional<at::Tensor>& tree_mask = c10::nullopt,
++        const c10::optional<at::Tensor>& tree_depths = c10::nullopt
+     );
+ 
+     void run_gr
+@@ -565,7 +567,9 @@ struct BC_Attention
+         const c10::optional<at::Tensor>& conv_slots,
+         const c10::optional<at::Tensor>& clip_positions,
+         bool active_lora,
+-        Graph* graph
++        Graph* graph,
++        const c10::optional<at::Tensor>& tree_mask = c10::nullopt,
++        const c10::optional<at::Tensor>& tree_depths = c10::nullopt
+     );
+ 
+     void hot_stages
+diff --git a/exllamav3/exllamav3_ext/libtorch/attention_bc.h b/exllamav3/exllamav3_ext/libtorch/attention_bc.h
+index 2e63eeb..6e89179 100644
+--- a/exllamav3/exllamav3_ext/libtorch/attention_bc.h
++++ b/exllamav3/exllamav3_ext/libtorch/attention_bc.h
+@@ -287,5 +287,7 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
+     py::arg("conv_state") = c10::nullopt,
+     py::arg("conv_slots") = c10::nullopt,
+     py::arg("clip_positions") = c10::nullopt,
+-    py::arg("use_lora") = true
++    py::arg("use_lora") = true,
++    py::arg("tree_mask") = c10::nullopt,
++    py::arg("tree_depths") = c10::nullopt
+ );
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm.cu b/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
+index 3d05d9e..b5408d1 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
+@@ -231,9 +231,9 @@ int exl3_gemm_gr
+     }
+ 
+ #if defined(USE_ROCM)
+-    // RDNA: m = 1..8 take the multi-row fdot2 GEMV (rocm/quant/exl3_gemv_multirow_rdna.cu), in and out of graph
++    // RDNA: m = 1..16 take the multi-row GEMV / gfx12 WMMA16 path (rocm/quant/exl3_gemv_multirow_rdna.cu), in and out of graph
+     // capture, ahead of every other path. Half-integer rates go as the pseudo width EXL3_HALF_BITS(K)
+-    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m >= 1 && size_m <= 8
++    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m >= 1 && size_m <= 16
+         && (!half_k || exl3_rocm_half_gemv_enabled()))
+     {
+         if (exl3_gemv_multirow_try_launch
+@@ -734,9 +734,9 @@ int exl3_mgemm_gr
+     }
+ 
+ #if defined(USE_ROCM)
+-    // RDNA: the plain-launch multi-matrix GEMVs (rocm/quant/exl3_gemv_multirow_rdna.cu, exl3_mgemv_rdna.cu)
+-    // take m = 1..8 ahead of the cooperative kernel, including sliced mode (Attention QKV, GDN QKVZ).
+-    if (size_m >= 1 && size_m <= 8 && force_shape_idx <= 0 && force_num_sms <= 0
++    // RDNA: the plain-launch multi-matrix GEMVs / gfx12 WMMA16 (rocm/quant/exl3_gemv_multirow_rdna.cu, exl3_mgemv_rdna.cu)
++    // take m = 1..16 ahead of the cooperative kernel, including sliced mode (Attention QKV, GDN QKVZ).
++    if (size_m >= 1 && size_m <= 16 && force_shape_idx <= 0 && force_num_sms <= 0
+         && (!half_k || exl3_rocm_half_gemv_enabled()))
+     {
+         if (exl3_mgemv_multirow_try_launch
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+index 1caf94f..c61c9c9 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+@@ -62,6 +62,7 @@
+ #include "../../compat.cuh"
+ #include "../../graph.cuh"
+ #include "../../quant/exl3_moe_coop.cuh"
++#include "../rdna_wmma.cuh"
+ #include "exl3_mgemv_rdna.cuh"
+ #include "exl3_gemv_kernel_rdna.cuh"
+ #include "exl3_gemv_multirow_rdna.cuh"
+@@ -72,9 +73,17 @@
+ int exl3_gemv_max_m()
+ {
+     const char* env = std::getenv("EXL3_GEMV_MAX_M");
+-    if (!env) return 8;
++    if (!env) return 16;
+     int v = atoi(env);
+-    return v < 1 ? 1 : (v > 8 ? 8 : v);
++    return v < 1 ? 1 : (v > 16 ? 16 : v);
++}
++
++static inline int exl3_rocm_wmma_min_m()
++{
++    const char* env = std::getenv("EXL3_ROCM_WMMA_MIN_M");
++    if (!env) return 9;
++    int v = atoi(env);
++    return v < 2 ? 2 : (v > 17 ? 17 : v);
+ }
+ 
+ // m == 1 goes through this structure too, with a row tile of 1 -- rows read
+@@ -858,6 +867,202 @@ __device__ __forceinline__ void exl3_gemv_mr_zero_epilogue
+     }
+ }
+ 
++// =============================================================================
++// RDNA4 (gfx12) WMMA 16-row dot core: M = 9..16 (or >= EXL3_ROCM_WMMA_MIN_M)
++// =============================================================================
++// Streams quantized B once per N-tile using the fast tiles decoder, transposes
++// the 16x16 B tile into gfx12 WmmaFragB via a 512-byte bank-conflict-free
++// per-warp LDS scratch (aliased with shared_mem before split-K reduction),
++// loads 16 rows of A_had in a single 128-bit load per lane, and issues one
++// native v_wmma_f32_16x16x16_f16_w32_gfx12 per K-tile.
++
++template <int bits, int cb, int U, int T>
++__device__ __forceinline__ void exl3_wmma16_step
++(
++    const char* a_c,
++    uint32_t& a_lane_off,
++    exl3_g_char* b_c,
++    const uint32_t b_stride,
++    uint32_t* off,
++    const Exl3LanePlan<bits>& lp,
++    uint32_t* sh_b_u32,
++    const int lane,
++    WmmaFragC* accC
++)
++{
++#if RDNA_WMMA_GFX12
++    constexpr int R = Exl3LanePlan<bits>::R;
++    constexpr int tile_bytes = Exl3Width<bits>::tile_bytes;
++    #pragma unroll
++    for (int i = 0; i < R; ++i) exl3_opaque(off[i]);
++    exl3_opaque(a_lane_off);
++
++    uint32_t raw[U][T][R];
++    WmmaFragA fa[U];
++
++    #pragma unroll
++    for (int u = 0; u < U; ++u)
++        #pragma unroll
++        for (int t = 0; t < T; ++t)
++            #pragma unroll
++            for (int i = 0; i < R; ++i)
++                raw[u][t][i] = exl3_ld_g(b_c + (size_t) u * b_stride + t * tile_bytes, off[i]);
++
++    #pragma unroll
++    for (int u = 0; u < U; ++u)
++        fa[u].data = *(const half8_t*) ((const char*) a_c + (size_t) u * 32 + a_lane_off);
++
++    #pragma unroll
++    for (int u = 0; u < U; ++u)
++    {
++        #pragma unroll
++        for (int t = 0; t < T; ++t)
++        {
++            FragB frag0, frag1;
++            exl3_dq_tile_decode<bits, cb>(raw[u][t], lp, frag0, frag1);
++            sh_b_u32[lane +  0] = *reinterpret_cast<const uint32_t*>(&frag0[0]);
++            sh_b_u32[lane + 32] = *reinterpret_cast<const uint32_t*>(&frag1[0]);
++            sh_b_u32[lane + 64] = *reinterpret_cast<const uint32_t*>(&frag0[1]);
++            sh_b_u32[lane + 96] = *reinterpret_cast<const uint32_t*>(&frag1[1]);
++            __syncwarp();
++            WmmaFragB fb;
++            fb.data = ((const half8_t*) sh_b_u32)[lane];
++            __syncwarp();
++            rdna_wmma::mma_sync(accC[t], fa[u], fb);
++        }
++    }
++#else
++    (void) a_c; (void) a_lane_off; (void) b_c; (void) b_stride;
++    (void) off; (void) lp; (void) sh_b_u32; (void) lane; (void) accC;
++#endif
++}
++
++template <int bits, int cb, int WARPS_PER_BLOCK, int T>
++__device__ __forceinline__ void exl3_gemv_dot_tile_wmma16_splitk
++(
++    const int tpb,
++    const half* __restrict__ A,
++    const int lda,
++    const uint16_t* __restrict__ B,
++    const int size_k,
++    const int n_tiles,
++    const int tile_n0,
++    const int warp_id,
++    const int lane,
++    char* shared_mem,
++    float* out,
++    const int rows_valid
++)
++{
++    A = exl3_uni_ptr(A);
++    B = exl3_uni_ptr(B);
++    const int n_tiles_u = exl3_uni(n_tiles);
++    const int tile_n_u = exl3_uni(tile_n0);
++    const int num_k_tiles = exl3_uni(size_k) / 16;
++    const int chunk = (num_k_tiles + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
++    const int kb0 = exl3_uni(warp_id) * chunk;
++    const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
++
++    WmmaFragC accC[T];
++    #pragma unroll
++    for (int t = 0; t < T; ++t) accC[t].clear();
++
++    if (kb0 < kb1)
++    {
++        constexpr int tile_bytes = Exl3Width<bits>::tile_bytes;
++        const Exl3LanePlan<bits> lp = exl3_lane_plan<bits>(lane);
++        constexpr int R = Exl3LanePlan<bits>::R;
++        uint32_t off[R];
++        #pragma unroll
++        for (int i = 0; i < R; ++i) off[i] = lp.off[i];
++
++        const uint32_t b_stride = (uint32_t) n_tiles_u * tile_bytes;
++        exl3_g_char* b_c = (exl3_g_char*) (const char*) B + ((size_t) kb0 * n_tiles_u + tile_n_u) * tile_bytes;
++        const char* a_c = (const char*) (A + kb0 * 16);
++        const int lda_b = exl3_uni(lda) * 2;
++        const int row_last = exl3_uni(rows_valid) - 1;
++        const int my_row = lane & 15;
++        const int my_row_clamped = my_row < row_last ? my_row : row_last;
++        uint32_t a_lane_off = (uint32_t) my_row_clamped * (uint32_t) lda_b + (uint32_t) ((lane & 16) >> 1) * 2u;
++
++        uint32_t* sh_b_u32 = ((uint32_t*) shared_mem) + warp_id * 128;
++        constexpr int U = (Exl3Width<bits>::half || bits <= 4) ? 2 : 1;
++
++        int k = kb0;
++        if (T > 1 && tpb == T)
++        {
++            if constexpr (U > 1)
++            {
++                for (; k + U <= kb1; k += U)
++                {
++                    exl3_wmma16_step<bits, cb, U, T>(a_c, a_lane_off, b_c, b_stride, off, lp, sh_b_u32, lane, accC);
++                    b_c += (size_t) U * b_stride;
++                    a_c += U * 32;
++                }
++            }
++            for (; k < kb1; ++k)
++            {
++                exl3_wmma16_step<bits, cb, 1, T>(a_c, a_lane_off, b_c, b_stride, off, lp, sh_b_u32, lane, accC);
++                b_c += b_stride;
++                a_c += 32;
++            }
++        }
++        else
++        {
++            if constexpr (U > 1)
++            {
++                for (; k + U <= kb1; k += U)
++                {
++                    exl3_wmma16_step<bits, cb, U, 1>(a_c, a_lane_off, b_c, b_stride, off, lp, sh_b_u32, lane, accC);
++                    b_c += (size_t) U * b_stride;
++                    a_c += U * 32;
++                }
++            }
++            for (; k < kb1; ++k)
++            {
++                exl3_wmma16_step<bits, cb, 1, 1>(a_c, a_lane_off, b_c, b_stride, off, lp, sh_b_u32, lane, accC);
++                b_c += b_stride;
++                a_c += 32;
++            }
++        }
++    }
++
++    // All warps finished reading sh_b_u32; reuse shared_mem as sh_red[WARPS][T][16][16]
++    __syncthreads();
++    float* sh_red = (float*) shared_mem;
++    const int c_row = lane & 15;
++    #pragma unroll
++    for (int t = 0; t < T; ++t)
++    {
++        if (t < tpb)
++        {
++            float* dst = sh_red + ((warp_id * T + t) * 16 + c_row) * 16;
++            #pragma unroll
++            for (int i = 0; i < 8; ++i)
++                dst[rdna_wmma::frag_c_col(lane, i)] = accC[t][i];
++        }
++    }
++    __syncthreads();
++
++    if (warp_id == 0 && lane < 16)
++    {
++        #pragma unroll
++        for (int t = 0; t < T; ++t)
++        {
++            if (t >= tpb) break;
++            #pragma unroll
++            for (int r = 0; r < 16; ++r)
++            {
++                float total = 0.0f;
++                #pragma unroll
++                for (int w = 0; w < WARPS_PER_BLOCK; ++w)
++                    total += sh_red[((w * T + t) * 16 + r) * 16 + lane];
++                out[t * 16 + r] = total;
++            }
++        }
++    }
++}
++
+ // =============================================================================
+ // Kernel 2: the split-K GEMV, M rows per warp, fused output epilogue
+ // =============================================================================
+@@ -898,15 +1103,25 @@ __device__ __forceinline__ void exl3_gemv_mr_body
+     // tile's rows keep the one-tile chain and reduction order
+     constexpr int T = EXL3_GEMV_TILES_TMAX;
+     float acc[T * M];
+-    exl3_gemv_dot_tile_splitk_t<bits, cb, WARPS_PER_BLOCK, M, false, T>
+-    (
+-        core, tpb, A, lda, B, size_k, n_tiles_j, tile_n, warp_id, lane, sh_red, acc,
+-        [&](int tn, int k0, int k1, float* o)
+-        {
+-            exl3_gemv_dot_tile_direct_mr<bits, cb, M>(A, lda, B, n_tiles_j, tn, lane, k0, k1, o, rows_valid);
+-        },
+-        rows_valid
+-    );
++    if constexpr (M == 16)
++    {
++        exl3_gemv_dot_tile_wmma16_splitk<bits, cb, WARPS_PER_BLOCK, T>
++        (
++            tpb, A, lda, B, size_k, n_tiles_j, tile_n, warp_id, lane, shared_mem, acc, rows_valid
++        );
++    }
++    else
++    {
++        exl3_gemv_dot_tile_splitk_t<bits, cb, WARPS_PER_BLOCK, M, false, T>
++        (
++            core, tpb, A, lda, B, size_k, n_tiles_j, tile_n, warp_id, lane, sh_red, acc,
++            [&](int tn, int k0, int k1, float* o)
++            {
++                exl3_gemv_dot_tile_direct_mr<bits, cb, M>(A, lda, B, n_tiles_j, tn, lane, k0, k1, o, rows_valid);
++            },
++            rows_valid
++        );
++    }
+     if (warp_id != 0) return;
+     if constexpr (M == 1)
+     {
+@@ -1130,6 +1345,7 @@ void exl3_gemv_mr_dot_conv1d
+ 
+ static inline int exl3_gemv_mr_row_tile(int size_m)
+ {
++    if (size_m >= exl3_rocm_wmma_min_m()) return 16;
+     return size_m <= 1 ? 1 : (size_m <= 2 ? 2 : (size_m <= 4 ? 4 : 8));
+ }
+ 
+@@ -1154,10 +1370,11 @@ static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
+     }
+ #define LAUNCH_MR_W(bits_val, codebook, warps_val, kernel_name, ...) \
+     switch (m_tile) { \
+-        case 1: LAUNCH_MR_M(bits_val, codebook, warps_val, 1, kernel_name, __VA_ARGS__) break; \
+-        case 2: LAUNCH_MR_M(bits_val, codebook, warps_val, 2, kernel_name, __VA_ARGS__) break; \
+-        case 4: LAUNCH_MR_M(bits_val, codebook, warps_val, 4, kernel_name, __VA_ARGS__) break; \
+-        case 8: LAUNCH_MR_M(bits_val, codebook, warps_val, 8, kernel_name, __VA_ARGS__) break; \
++        case 1:  LAUNCH_MR_M(bits_val, codebook, warps_val, 1,  kernel_name, __VA_ARGS__) break; \
++        case 2:  LAUNCH_MR_M(bits_val, codebook, warps_val, 2,  kernel_name, __VA_ARGS__) break; \
++        case 4:  LAUNCH_MR_M(bits_val, codebook, warps_val, 4,  kernel_name, __VA_ARGS__) break; \
++        case 8:  LAUNCH_MR_M(bits_val, codebook, warps_val, 8,  kernel_name, __VA_ARGS__) break; \
++        case 16: LAUNCH_MR_M(bits_val, codebook, warps_val, 16, kernel_name, __VA_ARGS__) break; \
+     }
+ #define LAUNCH_MR_CB(bits_val, codebook, kernel_name, ...) \
+     switch (warps) { \
+diff --git a/exllamav3/modules/arch_specific/dflash.py b/exllamav3/modules/arch_specific/dflash.py
+index 9253ac8..6485ad3 100644
+--- a/exllamav3/modules/arch_specific/dflash.py
++++ b/exllamav3/modules/arch_specific/dflash.py
+@@ -96,6 +96,7 @@ class DFlashInputLayer(Module):
+     @override
+     def load(self, device: torch.device, **kwargs):
+         super().load(device, **kwargs)
++        self._cached_mask_emb = None
+         if self.key_mask_embedding:
+             self.mask_embedding = self.config.stc.get_tensor(
+                 self.key_mask_embedding, device, allow_bf16 = True, no_defer = True
+@@ -105,6 +106,7 @@ class DFlashInputLayer(Module):
+     @override
+     def unload(self):
+         self.mask_embedding = None
++        self._cached_mask_emb = None
+         super().unload()
+ 
+ 
+@@ -119,9 +121,30 @@ class DFlashInputLayer(Module):
+         out_dtype: torch.dtype | None = None
+     ):
+         bsz, seqlen = x.shape
++        attached = self.attached_model()
++        # Fast single-anchor path: look up only the anchor token(s) from CPU embedding table
++        # and reuse the constant cached GPU mask embedding for the remaining (block_size - 1) rows
++        if (
++            not attached.loaded_tp and
++            self.embed_modules == 1 and
++            self.mask_embedding is None and
++            self.native_draft_len > 1
++        ):
++            emb_mod = attached.modules[0]
++            if getattr(self, "_cached_mask_emb", None) is None:
++                m_id = torch.tensor([[self.mask_token_id]], dtype = torch.long)
++                m_emb = emb_mod.forward(m_id, params)
++                if self.input_embedding_scale != 1.0:
++                    m_emb = m_emb * self.input_embedding_scale
++                self._cached_mask_emb = m_emb.detach()
++            anc_emb = emb_mod.forward(x, params)
++            if self.input_embedding_scale != 1.0:
++                anc_emb = anc_emb * self.input_embedding_scale
++            mask_rep = self._cached_mask_emb.expand(bsz, self.native_draft_len - 1, -1)
++            return torch.cat((anc_emb, mask_rep), dim = 1)
++
+         noise_mask = torch.full((bsz, self.native_draft_len - 1), self.mask_token_id, dtype = torch.long)
+         x = torch.cat((x, noise_mask), dim = -1)
+-        attached = self.attached_model()
+         if not attached.loaded_tp and self.embed_modules == 1:
+             x = attached.modules[0].forward(x, params)
+         elif not attached.loaded_tp:
+diff --git a/exllamav3/modules/arch_specific/dflash2.py b/exllamav3/modules/arch_specific/dflash2.py
+index cd6f6e5..e580d21 100644
+--- a/exllamav3/modules/arch_specific/dflash2.py
++++ b/exllamav3/modules/arch_specific/dflash2.py
+@@ -440,3 +440,65 @@ class DFlash2Selector(Module):
+             confidence.append(score)
+         out = torch.stack(path, dim = 1)
+         return out, (torch.stack(confidence, dim = 1) if return_confidence else None)
++
++
++    def build_lattice_from_candidates(
++        self,
++        hidden: torch.Tensor,
++        unary: torch.Tensor,
++        cands: torch.Tensor,
++        anchor_ids: torch.Tensor,
++        post_softcap: float = 0.0,
++    ) -> tuple[torch.Tensor, int]:
++        """Compute full DFlash-2 lattice [rows, K + K*K] float32 from pre-selected top-k candidates (bsz=1)."""
++        gate = self.hidden_proj.forward(hidden.half().contiguous(), params = {})
++        bsz, rows, K = unary.shape
++        assert bsz == 1
++        cuda = ext.HAS_DFLASH2 and hidden.is_cuda and self.pred_codebook.dtype in (torch.half, torch.bfloat16)
++        if cuda and hasattr(ext, "dflash2_build_lattice") and self.rank % 4 == 0:
++            anc_dev = anchor_ids.to(hidden.device, non_blocking = anchor_ids.is_pinned()).long().reshape(1).contiguous()
++            lat = torch.empty((rows, K + K * K), dtype = torch.float, device = hidden.device)
++            ext.dflash2_build_lattice(
++                unary.float().contiguous(), cands.long().contiguous(), gate.contiguous(),
++                self.pred_codebook, self.succ_codebook, anc_dev, float(post_softcap), lat,
++            )
++            return lat, K
++        anc = anchor_ids.to(hidden.device, non_blocking = anchor_ids.is_pinned()).long().view(1, 1).expand(1, K)
++        pred_ids = torch.cat([anc, cands[0, :-1]], dim = 0)
++        a_emb = F.embedding(pred_ids, self.pred_codebook).float()
++        b_emb = F.embedding(cands[0], self.succ_codebook).float()
++        g = gate[0].float().unsqueeze(1)
++        scores = torch.bmm(a_emb * g, b_emb.transpose(1, 2)) + unary[0].unsqueeze(1)
++        if post_softcap > 0.0:
++            scores = torch.tanh(scores / post_softcap) * post_softcap
++        lat = torch.cat([cands[0].float(), scores.reshape(rows, K * K)], dim = -1)
++        return lat, K
++
++
++    def build_lattice(
++        self,
++        hidden: torch.Tensor,
++        logits: torch.Tensor,
++        anchor_ids: torch.Tensor,
++        vocab_size: int | None = None,
++        scale: float = 1.0,
++        softcap: float = 0.0,
++        post_softcap: float = 0.0,
++    ) -> tuple[torch.Tensor, int]:
++        """Compute full DFlash-2 lattice [rows, K + K*K] float32 for tree drafting (bsz=1)."""
++        vocab_size = vocab_size or logits.shape[-1]
++        bsz, rows = logits.shape[:2]
++        assert bsz == 1
++        K = self.top_k
++        cuda = ext.HAS_DFLASH2 and hidden.is_cuda and self.pred_codebook.dtype in (torch.half, torch.bfloat16)
++        if cuda and K in (8, 16, 32) and logits.stride(-1) == 1:
++            unary = torch.empty((1, rows, K), dtype = torch.float, device = hidden.device)
++            cands = torch.empty((1, rows, K), dtype = torch.long, device = hidden.device)
++            ext.dflash2_topk(logits, vocab_size, scale, softcap, unary, cands)
++        else:
++            l = logits[..., :vocab_size].float() * scale
++            if softcap > 0.0:
++                l = torch.tanh(l / softcap) * softcap
++            unary, cands = torch.topk(l, K, dim = -1, sorted = False)
++
++        return self.build_lattice_from_candidates(hidden, unary, cands, anchor_ids, post_softcap = post_softcap)
+diff --git a/exllamav3/modules/attention_fn/bc_attn.py b/exllamav3/modules/attention_fn/bc_attn.py
+index 18638a9..f8b1df4 100644
+--- a/exllamav3/modules/attention_fn/bc_attn.py
++++ b/exllamav3/modules/attention_fn/bc_attn.py
+@@ -506,6 +506,7 @@ class BCAttn:
+             combine_subtiles,
+             decode_row_layout,
+             _paged_attn_decode_split_kernel,
++            _paged_attn_decode_split_kernel_tree,
+             _paged_attn_decode_combine_kernel,
+             _paged_attn_decode_split_kernel_pq,
+             _paged_attn_decode_combine_kernel_pq,
+@@ -545,6 +546,9 @@ class BCAttn:
+             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
+         )
+         split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
++        if regime == 3 and not self.per_query:
++            split_kernel = _paged_attn_decode_split_kernel_tree
++            sig = sig | {"tree_mask": "*i32", "tree_depths": "*i32"}
+         if self.per_query:
+             # Per-query forms: factored relative states + flipped fp16 bank, sinks per (row, head) in the combine
+             rb = self.module.rel_bias
+@@ -961,6 +965,8 @@ class BCAttn:
+         conv_mode: int = 0,
+         clip_positions: torch.Tensor | None = None,
+         use_lora: bool = True,
++        tree_mask: torch.Tensor | None = None,
++        tree_depths: torch.Tensor | None = None,
+     ) -> torch.Tensor | None:
+         bsz, q_len, _ = x.shape
+ 
+@@ -968,7 +974,11 @@ class BCAttn:
+         # dense attention is exact), gathered sparse above it. Sparse slots are decode-only;
+         # other shapes fall back to the eager path, which maintains the planes identically
+         regime, t_total = 0, 0
+-        if self.qsa:
++        if tree_mask is not None and tree_depths is not None:
++            if self.qsa or self.kv_conv or self.per_query or self.hot is not None:
++                return None
++            regime = 3
++        elif self.qsa:
+             assert host_seqlens is not None, "BC_Attention: QSA step requires host seqlens"
+             t_total = int(host_seqlens.max().item()) + q_len
+             if t_total > self.qsa_threshold:
+@@ -1010,7 +1020,7 @@ class BCAttn:
+         y = torch.empty((bsz, q_len, self.hidden_size), dtype = self.o_dtype, device = x.device)
+         self.bc.run(bsz, q_len, x, y, cache_seqlens, block_table, position, positions,
+                     position_ids, inv_freq, regime, t_total, xk, xv, conv_state, conv_slots, clip_positions,
+-                    use_lora = use_lora)
++                    use_lora = use_lora, tree_mask = tree_mask, tree_depths = tree_depths)
+         return y
+ 
+ 
+diff --git a/exllamav3/modules/attention_fn/common.py b/exllamav3/modules/attention_fn/common.py
+index 357bdc6..71a450a 100644
+--- a/exllamav3/modules/attention_fn/common.py
++++ b/exllamav3/modules/attention_fn/common.py
+@@ -34,6 +34,8 @@ class AttnArgs(NamedTuple):
+     rel_bias: torch.Tensor | None = None    # (bsz, q_len, q_heads, extent) bias on the logit of the key
+                                             # `distance` positions back, distance < extent (Inkling2). With it,
+                                             # sinks may be per query: (bsz, q_len, q_heads)
++    tree_mask: torch.Tensor | None = None   # (q_len,) int32 ancestor bitmask for speculative tree verify
++    tree_depths: torch.Tensor | None = None # (q_len,) int32 tree depth (0..q_len-1) per query row
+ 
+     def per_query(self) -> bool:
+         """Logit terms that vary per query row; only the functions in dispatch._fns_per_query take them"""
+diff --git a/exllamav3/modules/attention_fn/dispatch.py b/exllamav3/modules/attention_fn/dispatch.py
+index 8d42d29..773f257 100644
+--- a/exllamav3/modules/attention_fn/dispatch.py
++++ b/exllamav3/modules/attention_fn/dispatch.py
+@@ -114,6 +114,8 @@ def attn_dispatch(
+     max_kv_len: int | None = None,
+     staging_pages: int | None = None,
+     rel_bias: torch.Tensor | None = None,
++    tree_mask: torch.Tensor | None = None,
++    tree_depths: torch.Tensor | None = None,
+ ):
+     """
+     Select and run the first compatible attention implementation for the supplied tensors.
+@@ -173,6 +175,8 @@ def attn_dispatch(
+         sink_key0 = sink_key0,
+         staging_pages = staging_pages,
+         rel_bias = rel_bias,
++        tree_mask = tree_mask,
++        tree_depths = tree_depths,
+     )
+     # Quant-direct calls select among the qc-aware backends only; a separate hint slot keeps a function that
+     # won a cache-less or fp16-cache call from being retried on quant-direct arguments (it cannot see q_cache
+diff --git a/exllamav3/modules/attention_fn/triton_paged.py b/exllamav3/modules/attention_fn/triton_paged.py
+index 2fe34e6..77c5a8f 100644
+--- a/exllamav3/modules/attention_fn/triton_paged.py
++++ b/exllamav3/modules/attention_fn/triton_paged.py
+@@ -1159,6 +1159,9 @@ def _decode_split_body(
+     D_REL: tl.constexpr,       # > 0: factored rel_bias (rel = clipped states, rel_bank = reversed fp16 bank)
+     D_REL_PAD: tl.constexpr,   # max(16, next_pow2(D_REL))
+     T_W: tl.constexpr,         # next_pow2(BLOCK_N + q_len - 1) for q_len > 1 gather
++    tree_mask,                 # (q_len,) int32 ancestor bitmask when HAS_TREE_MASK, unused otherwise
++    tree_depths,               # (q_len,) int32 depth per node when HAS_TREE_MASK, unused otherwise
++    HAS_TREE_MASK: tl.constexpr,
+ ):
+     """Flash-decoding phase 1: one program per (batch, kv_head, row block, kv split). The rows of a
+     kv head are its (query position, sibling q head) pairs packed densely (decode_row_layout), so a
+@@ -1216,7 +1219,12 @@ def _decode_split_body(
+         q_tile = _rot_h32(q_tile, h32, BLOCK_ROWS, HD_PAD)
+ 
+     q_abs_0 = total_k_len - q_len
+-    q_abs = q_abs_0 + row_q
++    if HAS_TREE_MASK:
++        q_tree_mask = tl.load(tree_mask + row_q, mask=valid_row, other=0)
++        q_tree_depth = tl.load(tree_depths + row_q, mask=valid_row, other=0)
++        q_abs = q_abs_0 + q_tree_depth
++    else:
++        q_abs = q_abs_0 + row_q
+     qk_scale_log2e = scale * 1.4426950408889634
+ 
+     if D_REL > 0:
+@@ -1311,12 +1319,20 @@ def _decode_split_body(
+                 scores += bias.to(tl.float32) * 1.4426950408889634
+ 
+         valid = valid_row[:, None] & (offs_n[None, :] < n_end)
+-        if CAUSAL and q_len > 1:
+-            valid = valid & (offs_n[None, :] <= q_abs[:, None])
+-        if WINDOW_LEFT >= 0:
+-            valid = valid & (offs_n[None, :] >= q_abs[:, None] - WINDOW_LEFT)
+-        if WINDOW_RIGHT >= 0 and not CAUSAL:
+-            valid = valid & (offs_n[None, :] <= q_abs[:, None] + WINDOW_RIGHT)
++        if HAS_TREE_MASK:
++            k_rel = offs_n[None, :] - q_abs_0
++            in_tree = k_rel >= 0
++            tree_ok = ((q_tree_mask[:, None] >> tl.maximum(k_rel, 0)) & 1) != 0
++            valid = valid & ((~in_tree) | tree_ok)
++            if WINDOW_LEFT >= 0:
++                valid = valid & (in_tree | (offs_n[None, :] >= q_abs[:, None] - WINDOW_LEFT))
++        else:
++            if CAUSAL and q_len > 1:
++                valid = valid & (offs_n[None, :] <= q_abs[:, None])
++            if WINDOW_LEFT >= 0:
++                valid = valid & (offs_n[None, :] >= q_abs[:, None] - WINDOW_LEFT)
++            if WINDOW_RIGHT >= 0 and not CAUSAL:
++                valid = valid & (offs_n[None, :] <= q_abs[:, None] + WINDOW_RIGHT)
+         scores = tl.where(valid, scores, -float("inf"))
+ 
+         m_new = tl.maximum(m, tl.max(scores, axis=1))
+@@ -1416,7 +1432,50 @@ def _paged_attn_decode_split_kernel(
+     BLOCK_N: tl.constexpr,
+ ):
+     _decode_split_body(
+-        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16,
++        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, cache_seqlens, cache_seqlens, False,
++    )
++
++
++@triton.jit
++def _paged_attn_decode_split_kernel_tree(
++    q,
++    k_cache,
++    v_cache,
++    block_table,
++    cache_seqlens,
++    out,
++    partial_o,
++    partial_ml,
++    k_scales,
++    v_scales,
++    h32,
++    split_len,
++    num_pages_per_seq,
++    num_splits,
++    sinks,
++    tree_mask,
++    tree_depths,
++    QCK: tl.constexpr,
++    QCV: tl.constexpr,
++    q_len: tl.constexpr,
++    kv_append_len: tl.constexpr,
++    n_q_heads: tl.constexpr,
++    n_kv_heads: tl.constexpr,
++    page_size: tl.constexpr,
++    head_dim: tl.constexpr,
++    HD_PAD: tl.constexpr,
++    scale: tl.constexpr,
++    CAUSAL: tl.constexpr,
++    WINDOW_LEFT: tl.constexpr,
++    WINDOW_RIGHT: tl.constexpr,
++    SOFTCAP: tl.constexpr,
++    FINAL: tl.constexpr,
++    HAS_SINKS: tl.constexpr,
++    BLOCK_ROWS: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++):
++    _decode_split_body(
++        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, tree_mask, tree_depths, True,
+     )
+ 
+ 
+@@ -1464,7 +1523,7 @@ def _paged_attn_decode_split_kernel_pq(
+     T_W: tl.constexpr,
+ ):
+     _decode_split_body(
+-        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, rel, rel_bank, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, SINK_ROWS, REL_EXTENT, D_REL, D_REL_PAD, T_W,
++        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, rel, rel_bank, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, SINK_ROWS, REL_EXTENT, D_REL, D_REL_PAD, T_W, cache_seqlens, cache_seqlens, False,
+     )
+ 
+ 
+@@ -1679,6 +1738,8 @@ def paged_attn_triton_decode(
+     num_stages: int | None = None,
+     rel_bias: torch.Tensor | None = None,   # (bsz, q_len, q_heads, extent), see AttnArgs.rel_bias; sinks may
+                                             # then also be per query, (bsz, q_len, q_heads)
++    tree_mask: torch.Tensor | None = None,  # (q_len,) int32 ancestor bitmask
++    tree_depths: torch.Tensor | None = None,# (q_len,) int32 depth per node
+ ) -> torch.Tensor:
+     """Flash-decoding paged attention for short queries: the kv sequence is split across
+     programs (sized from the block table, so no host sync on cache_seqlens) and reduced in a
+@@ -1734,8 +1795,13 @@ def paged_attn_triton_decode(
+         sinks, rel_bias, q, allow_factored = allow_factored, want_rev = True,
+     )
+     per_query = sink_rows or rel_extent > 0
++    has_tree = tree_mask is not None and not per_query
+     d_rel_pad = max(16, triton.next_power_of_2(d_rel)) if d_rel > 0 else 16
+-    split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
++    split_kernel = (
++        _paged_attn_decode_split_kernel_pq if per_query else
++        _paged_attn_decode_split_kernel_tree if has_tree else
++        _paged_attn_decode_split_kernel
++    )
+ 
+     if qc is not None:
+         k_scales, v_scales, qck, qcv = qc
+@@ -1790,7 +1856,7 @@ def paged_attn_triton_decode(
+             q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml,
+             k_scales, v_scales, h32,
+             split_len, num_pages_per_seq, splits, sinks,
+-        ) + ((rel, rel_bank) if per_query else ()) + (
++        ) + ((rel, rel_bank) if per_query else ((tree_mask, tree_depths) if has_tree else ())) + (
+             qck, qcv, q_len, kv_append_len, n_q_heads, n_kv_heads,
+             page_size, head_dim, hd_pad, float(softmax_scale),
+             bool(causal), int(window_left), int(window_right), float(softcap or 0.0),
+@@ -1800,7 +1866,7 @@ def paged_attn_triton_decode(
+ 
+     with torch.cuda.device(q.device):
+         pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
+-                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0]) + \
++                    window_right >= 0, has_sinks, has_tree, num_warps, num_stages, candidates[0]) + \
+                    ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
+         block_n = pick_config(
+             q.device, "paged_attn_decode", pick_key, candidates,
+@@ -1861,6 +1927,8 @@ def fn_triton_paged_attn_decode(args: AttnArgs) -> torch.Tensor | None:
+         sinks=args.sinks,
+         max_kv_len=args.max_kv_len,
+         rel_bias=args.rel_bias,
++        tree_mask=args.tree_mask,
++        tree_depths=args.tree_depths,
+     )
+ 
+ 
+@@ -2967,6 +3035,8 @@ def paged_attn_triton_prefill(
+     v_new: torch.Tensor | None = None,
+     rel_bias: torch.Tensor | None = None,   # (bsz, q_len, q_heads, extent), see AttnArgs.rel_bias; sinks may
+                                             # then also be per query, (bsz, q_len, q_heads)
++    tree_mask: torch.Tensor | None = None,  # (q_len,) int32 ancestor bitmask
++    tree_depths: torch.Tensor | None = None,# (q_len,) int32 depth per node
+ ) -> torch.Tensor:
+     """Prefill (large q_len) attention over the paged cache.
+ 
+@@ -3883,6 +3953,8 @@ def fn_triton_paged_attn_decode_qc(args: AttnArgs) -> torch.Tensor | None:
+         pre_appended_len=args.q_len,
+         n_kv_heads_override=args.num_kv_heads,
+         max_kv_len=args.max_kv_len,
++        tree_mask=args.tree_mask,
++        tree_depths=args.tree_depths,
+     )
+ 
+ 
+diff --git a/exllamav3/modules/attn.py b/exllamav3/modules/attn.py
+index f09b4fa..d83754b 100644
+--- a/exllamav3/modules/attn.py
++++ b/exllamav3/modules/attn.py
+@@ -893,13 +893,21 @@ class Attention(Module):
+             qg, kv = self.prealloc_qkv_out_1
+             c_ptrs = self.prealloc_qkv_cptrs_1
+         else:
+-            qkvh = torch.empty((mq.num_src, m, self.q_proj.in_features), dtype = torch.half, device = x.device)
+-            if self.interleaved_gate:
+-                qg = torch.empty((1, m, 2 * n_q), dtype = torch.half, device = x.device)
++            cache_m = getattr(self, "_prealloc_qkv_m", None)
++            if cache_m is None:
++                cache_m = self._prealloc_qkv_m = {}
++            entry = cache_m.get(m)
++            if entry is None:
++                qkvh = torch.empty((mq.num_src, m, self.q_proj.in_features), dtype = torch.half, device = x.device)
++                if self.interleaved_gate:
++                    qg = torch.empty((1, m, 2 * n_q), dtype = torch.half, device = x.device)
++                else:
++                    qg = torch.empty((2, m, n_q), dtype = torch.half, device = x.device)
++                kv = torch.empty((2, m, n_kv), dtype = torch.half, device = x.device)
++                c_ptrs = mq.c_ptrs([qg[0], kv[0], kv[1]] + ([qg[1]] if self.g_proj is not None else []))
++                entry = cache_m[m] = (qkvh, qg, kv, c_ptrs)
+             else:
+-                qg = torch.empty((2, m, n_q), dtype = torch.half, device = x.device)
+-            kv = torch.empty((2, m, n_kv), dtype = torch.half, device = x.device)
+-            c_ptrs = mq.c_ptrs([qg[0], kv[0], kv[1]] + ([qg[1]] if self.g_proj is not None else []))
++                qkvh, qg, kv, c_ptrs = entry
+         ext.exl3_mgemm(
+             x,
+             mq.ptrs_trellis,
+@@ -1279,7 +1287,7 @@ class Attention(Module):
+         # Graph-captured C++ path for the whole decode attention block (causality is baked
+         # into the slot kernels, so non-causal callers like the DFlash draft graph too)
+         if (
+-            _bc_attn_enable and non_causal_spans is None and
++            _bc_attn_enable and non_causal_spans is None and params.get("tree_mask") is None and
+             _bc_slot_ok(bsz, seqlen) and (self._lora_bc or not params.get("use_lora", True))
+         ):
+             o = self.bc_attn_step(x, cache, params, block_table, cache_seqlens,
+@@ -1489,6 +1497,8 @@ class Attention(Module):
+                 dispatch_cache = self.dispatch_cache,
+                 max_kv_len = max_kv_len,
+                 staging_pages = staging_pages,
++                tree_mask = get_for_device(params, "tree_mask", self.device, None),
++                tree_depths = get_for_device(params, "tree_depths", self.device, None),
+             )
+ 
+         if self.headwise_gate:
+diff --git a/exllamav3/modules/sliding_attn.py b/exllamav3/modules/sliding_attn.py
+index 1d36441..6ed1a30 100644
+--- a/exllamav3/modules/sliding_attn.py
++++ b/exllamav3/modules/sliding_attn.py
+@@ -1172,12 +1172,15 @@ class SlidingAttention(Module):
+         positions = get_for_device(params, "positions", self.device, None)
+         position_ids = get_for_device(params, "position_ids", self.device, None)
+         inv_freq = get_for_device(params, "inv_freq", self.device, None)
++        tree_mask = get_for_device(params, "tree_mask", self.device, None)
++        tree_depths = get_for_device(params, "tree_depths", self.device, None)
+         position = params.get("position", 0)
+ 
+         k_states, v_states = rsl.get_state_tensors()
+         bt, cache_seqlens = self._decode_state_prep(rsg, k_states, v_states, seqlen, params)
+         return bca.step(x, cache_seqlens, bt, position, positions, position_ids, inv_freq, causal = causal,
+-                        xk = xk, xv = xv, use_lora = params.get("use_lora", True), **extras)
++                        xk = xk, xv = xv, use_lora = params.get("use_lora", True),
++                        tree_mask = tree_mask, tree_depths = tree_depths, **extras)
+ 
+ 
+     def decode_flash_attn_nc(
+@@ -1390,6 +1393,8 @@ class SlidingAttention(Module):
+                 sinks = sinks,
+                 rel_bias = rel_bias,
+                 max_kv_len = S,
++                tree_mask = get_for_device(params, "tree_mask", self.device, None),
++                tree_depths = get_for_device(params, "tree_depths", self.device, None),
+             )
+ 
+         else:
+diff --git a/exllamav3/util/backend.py b/exllamav3/util/backend.py
+index 742ec44..94b5243 100644
+--- a/exllamav3/util/backend.py
++++ b/exllamav3/util/backend.py
+@@ -69,7 +69,7 @@ HC_FOLD_MAX_R = 32 if ROCM else 8
+ # Largest batch that takes the decode paths running a layer's attention, GDN, MLP or MoE as one C++ call. At
+ # most MAX_BSZ of BC_Attention and BC_GatedDeltaNetSplit and MAX_BSZN of mlp.h, which are the same on every
+ # backend. ROCm stops at 8, where its own multi-row decode kernels end
+-DECODE_MAX_BSZ = 8 if ROCM else 32
++DECODE_MAX_BSZ = 16 if ROCM else 32
+ 
+ # Split-decode attention (triton_paged.py, bc_attn.py): AMD's Triton backend runs the split kernel at
+ # 8 warps / 1 stage without spilling to scratch, where 4 / 2 does. gfx1100 is measured separately: at
