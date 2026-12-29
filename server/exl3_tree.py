@@ -152,6 +152,47 @@ def _sample_node_full_vocab(
     return int(torch.multinomial(probs, 1).item()), ent
 
 
+class CopyIndex:
+    """Latest earlier occurrence of the text's tail, for verifying copied text without a draft pass."""
+
+    NGRAM = 8
+    MATCH_MAX = 32
+
+    def __init__(self):
+        self.ends: dict[bytes, int] = {}  # n-gram -> index of its last token
+        self.indexed = self.NGRAM - 1
+
+    def propose(self, hist: np.ndarray, n: int, rows: int) -> tuple[int, list[int]]:
+        """(match length, the `rows` tokens that followed the match) for the tail of hist[:n]."""
+        g = self.NGRAM
+        # The tail itself is indexed by a later call, so it never matches itself
+        for i in range(self.indexed, n - 1):
+            self.ends[hist[i - g + 1 : i + 1].tobytes()] = i
+        self.indexed = max(self.indexed, n - 1)
+        end = self.ends.get(hist[n - g : n].tobytes()) if n > g else None
+        if end is None:
+            return 0, []
+        match = g
+        while match < self.MATCH_MAX and match <= end and hist[end - match] == hist[n - 1 - match]:
+            match += 1
+        # np.resize cycles a continuation shorter than the window (text repeating with a short period)
+        return match, np.resize(hist[end + 1 : min(end + 1 + rows, n)], rows).tolist()
+
+
+class CopyChain:
+    """Linear proposal with DraftTree's interface. Nothing is drawn, so the verifier samples from the target alone."""
+
+    def __init__(self, ids: list[int]):
+        self.n = len(ids)
+        self.ids = ids
+        self.parents = list(range(-1, self.n - 1))
+        self.drawn = [-1] * self.n
+        self.q_maps = [{}] * self.n
+
+    def find_child(self, v: int, tok: int) -> int:
+        return v + 1 if v + 1 < self.n and self.ids[v + 1] == tok else -1
+
+
 class TreeSpecRunner:
     """Single-sequence ExLlamaV3 runner with lossless DFlash-2 SPEC_TREE_N=16 tree speculation."""
 
@@ -165,7 +206,9 @@ class TreeSpecRunner:
         tree_n: int = 16,
         chunk_size: int = 512,
         sparse_head_cap: int = 0,
+        copy_n: int = 32,
     ):
+        self.copy_n = int(copy_n)  # most rows verified for copied text; 0 always drafts
         self.model = model
         self.cache = cache
         self.tokenizer = tokenizer
@@ -384,6 +427,8 @@ class TreeSpecRunner:
                 self.sparse_head.rebuild()
 
         # Pre-allocated growing int32 history buffer for spec-tree suffix matching
+        copy_index = CopyIndex()
+        copy_rounds = 0
         hist_cap = prompt_len + max_new_tokens + 64
         hist_buf = np.empty(hist_cap, dtype=np.int32)
         hist_buf[:pf_end] = ids_cpu[0, :pf_end].numpy()
@@ -400,39 +445,54 @@ class TreeSpecRunner:
         # Incremental decode loop
         t_gen0 = time.perf_counter()
         while len(generated) < max_new_tokens:
-            bt = self._block_table_for(past_len + self.tree_n + 32)
+            bt = self._block_table_for(past_len + max(self.tree_n, self.copy_n) + 32)
             cs = torch.tensor([past_len], dtype=torch.int32)
-
-            # 2a. Draft pass: DFlash-2 forward -> 15-row lattice -> 16-node fitted tree
             t_round0 = time.perf_counter()
-            anc = torch.tensor([[anchor_id]], dtype=torch.long)
-            d_params = {
-                "attn_mode": "flash_attn",
-                "block_table": bt,
-                "cache": self.draft_cache,
-                "cache_seqlens": cs,
-                "recurrent_states": [self._rs_draft],
-            }
-            if self.sparse_head is not None:
-                d_params["sparse_head"] = self.sparse_head.round_flag()
-            out_state = self.draft_model.forward(input_ids=anc, params=d_params)
-            lat_gpu, top_k_lat = self.draft_model.sample_lattice_from_state(out_state, d_params)
 
-            lat_np = lat_gpu.cpu().numpy()
-            cur_ent = (sum(ent_window) / len(ent_window)) if ent_window else 0.3
-            tree = self.tree_builder.build(
-                hist_buf[:hist_len],
-                anchor_id,
-                lat_np,
-                top_k_lat,
-                n_nodes=self.tree_n,
-                depth_max=min(15, max_new_tokens - len(generated)),
-                draw=(temperature > 0.0),
-                temp=temperature if temperature > 0.0 else 1.0,
-                entropy=cur_ent,
-            )
+            # 2a. Copied text: a long exact match replaces the draft pass, and a longer one widens the window.
+            # One wrong token drops the match to zero, so drafting resumes until the texts line up again.
+            tree = None
+            if self.copy_n:
+                hist_buf[hist_len] = anchor_id
+                room = min(max_new_tokens - len(generated), self.cache.max_num_tokens - past_len - 1)
+                match, chain = copy_index.propose(hist_buf, hist_len + 1, self.copy_n - 1)
+                rows = self.copy_n if match >= 32 else self.tree_n if match >= 16 else 0
+                rows = min(rows, room)
+                if rows > 1:
+                    tree = CopyChain([anchor_id] + chain[: rows - 1])
+                    copy_rounds += 1
+            drafted = tree is None
 
-            # 2b. Target 16-node tree verify pass (single M=16 forward!)
+            # 2b. Draft pass: DFlash-2 forward -> 15-row lattice -> 16-node fitted tree
+            if drafted:
+                anc = torch.tensor([[anchor_id]], dtype=torch.long)
+                d_params = {
+                    "attn_mode": "flash_attn",
+                    "block_table": bt,
+                    "cache": self.draft_cache,
+                    "cache_seqlens": cs,
+                    "recurrent_states": [self._rs_draft],
+                }
+                if self.sparse_head is not None:
+                    d_params["sparse_head"] = self.sparse_head.round_flag()
+                out_state = self.draft_model.forward(input_ids=anc, params=d_params)
+                lat_gpu, top_k_lat = self.draft_model.sample_lattice_from_state(out_state, d_params)
+
+                lat_np = lat_gpu.cpu().numpy()
+                cur_ent = (sum(ent_window) / len(ent_window)) if ent_window else 0.3
+                tree = self.tree_builder.build(
+                    hist_buf[:hist_len],
+                    anchor_id,
+                    lat_np,
+                    top_k_lat,
+                    n_nodes=self.tree_n,
+                    depth_max=min(15, max_new_tokens - len(generated)),
+                    draw=(temperature > 0.0),
+                    temp=temperature if temperature > 0.0 else 1.0,
+                    entropy=cur_ent,
+                )
+
+            # 2c. Target verify pass (single M=16 or M=32 forward!)
             tn = tree.n
             tree_ids = torch.tensor([tree.ids], dtype=torch.long)
             is_linear = all(tree.parents[i] == i - 1 for i in range(1, tn))
@@ -457,7 +517,7 @@ class TreeSpecRunner:
             t_params.update(self.draft_model.draft_verifier_params)
             logits = self.model.forward(input_ids=tree_ids, params=t_params)
 
-            # 2c. Batched GPU selection (1 sync total!) + lossless tree verification walk on CPU
+            # 2d. Batched GPU selection (1 sync total!) + lossless tree verification walk on CPU
             logits_v = logits[0, :tn, :self.vocab_size]
             if temperature <= 0.0:
                 argm_cpu = torch.argmax(logits_v, dim=-1).cpu().tolist()
@@ -513,11 +573,11 @@ class TreeSpecRunner:
             rounds += 1
             accepted_draft += (k - 1)
 
-            # 2d. Compact KV cache if a non-prefix branch was accepted & rewind target SWA state
+            # 2e. Compact KV cache if a non-prefix branch was accepted & rewind target SWA state
             self._compact_tree_kv(past_len, path, tn)
             self._rs_target.rewind(tn - k)
 
-            # 2e. Always update DFlash-2 KV cache so target & draft states stay aligned for prefix caching
+            # 2f. Always update DFlash-2 KV cache so target & draft states stay aligned for prefix caching
             taps = [t[:, path] for t in t_params["export_states"]]
             self.draft_model.update_kv_from_target(
                 target_hidden=taps,
@@ -533,7 +593,8 @@ class TreeSpecRunner:
             # Advance sequence state
             if self.sparse_head is not None:
                 self.sparse_head.observe(torch.tensor(emitted, dtype=torch.long), weight=1.0)
-                self.sparse_head.note_round(time.perf_counter() - t_round0, max(1, tn - 1), 1)
+                if drafted:
+                    self.sparse_head.note_round(time.perf_counter() - t_round0, max(1, tn - 1), 1)
                 self.sparse_head.maintain()
             hist_buf[hist_len] = anchor_id
             hist_len += 1
@@ -598,6 +659,7 @@ class TreeSpecRunner:
             "time_prefill": t_prefill,
             "time_generate": t_gen,
             "rounds": rounds,
+            "copy_rounds": copy_rounds,
             "accepted_draft_tokens": accepted_draft,
             "mean_acc_len": new_tokens / max(1, rounds),
             "ms_per_step": (t_gen * 1000.0) / max(1, rounds),

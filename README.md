@@ -14,6 +14,12 @@ RX 9070 XT 16 GB (`gfx1201`), CachyOS Linux, ROCm 10.2 / PyTorch `2.13.0+rocm10.
 | EXL3 `SC-3.0bpw` | 256K (4-bit KV) | `6.0bpw` + `sdh=8192` | 0.0194 | 105–118 tok/s | 100–102 tok/s | 409–437 tok/s | 2,013 tok/s | 14.6 / 15.9 GiB |
 | GGUF `IQ3_XS` (`glimmer-turbo`) | 256K (`q4_0` KV) | `Q4_K_M` | ~0.07+ | ~90 tok/s | ~72 tok/s | ~148–197 tok/s | ~1,100 tok/s | ~15.5 / 15.9 GiB |
 
+The Rewrite column overstates real rewriting: that prompt ran without the system message that turns thinking off, so the model mostly echoed its prompt. For real edits, see below.
+
+### Copied text
+
+When the output repeats earlier text, such as returning a whole file with a small edit, the server checks up to 32 tokens per step against that text and skips the drafter. Every token is still verified by the model. Full-file edit through the server (1,520 tokens, `SC-3.5bpw`, 128K): **~240 -> ~390 tok/s**. Ordinary code and prose run at the same speed as before.
+
 ## Setup
 
 Requires a Python environment with ROCm PyTorch, `ninja`, and `g++`.
@@ -23,6 +29,8 @@ git clone https://github.com/verusferro/glimmer-exl3-rdna4.git
 cd glimmer-exl3-rdna4
 PYTHON=/path/to/venv/bin/python ./install.sh
 ```
+
+Updating from an earlier version: move the old `exllamav3/` folder aside and rerun `install.sh`. The server needs the matching kernels, and is slower without them.
 
 Download the EXL3 weights ([Honkware](https://huggingface.co/Honkware)):
 
@@ -50,10 +58,10 @@ See [run-glimmer-exl3.sh](run-glimmer-exl3.sh) for all env overrides (`EXL3_CTX`
 
 ## What's Changed
 
-- `exl3_gemv_multirow_rdna.cu` — RDNA4 WMMA `M=16` streaming EXL3 kernel (`WARPS=8`) for 16-token parallel verification.
+- `exl3_gemv_multirow_rdna.cu` — RDNA4 WMMA streaming EXL3 kernel (`WARPS=8`) that verifies 16 or 32 tokens per weight decode.
 - `dflash2.cu` — fused HIP `dflash2_build_lattice` kernel (0.83 ms -> 0.05 ms).
 - `attention.cpp` / `triton_paged.py` — native `tree_mask` support for `BC_Attention` (regime 3) and Triton paged attention.
-- `server/exl3_tree.py` — lossless DFlash-2 tree runner with multi-turn KV+SWA prefix caching and dynamic `SparseHead` shortlist.
+- `server/exl3_tree.py` — lossless DFlash-2 tree runner with copy windows, multi-turn KV+SWA prefix caching and dynamic `SparseHead` shortlist.
 - `server/exl3-server.py` — single-GPU-worker FastAPI server (avoids cross-thread HIP faults), SSE streaming, and runtime PEFT LoRA loading.
 
 ## Credits

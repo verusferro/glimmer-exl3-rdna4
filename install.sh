@@ -21,8 +21,12 @@ fi
 echo "==> Applying RDNA4 WMMA + DFlash-2 tree patch"
 if git -C "$EXL3_DIR" apply --check "$ROOT/patches/exllamav3-rdna4-dflash2-tree.patch" 2>/dev/null; then
   git -C "$EXL3_DIR" apply "$ROOT/patches/exllamav3-rdna4-dflash2-tree.patch"
+elif git -C "$EXL3_DIR" apply --reverse --check "$ROOT/patches/exllamav3-rdna4-dflash2-tree.patch" 2>/dev/null; then
+  echo "    (Patch already applied)"
 else
-  echo "    (Patch already applied or tree modified; continuing)"
+  echo "ERROR: $EXL3_DIR has an older version of this patch or other edits." >&2
+  echo "       Move it aside and rerun install.sh to get a clean, patched copy." >&2
+  exit 1
 fi
 
 echo "==> Installing spec_tree wrapper & compiling libspec_tree.so"

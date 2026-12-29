@@ -378,7 +378,7 @@ index 2e63eeb..6e89179 100644
 +    py::arg("tree_depths") = c10::nullopt
  );
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm.cu b/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
-index 3d05d9e..b5408d1 100644
+index 3d05d9e..a5e1e65 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
 @@ -231,9 +231,9 @@ int exl3_gemm_gr
@@ -389,7 +389,7 @@ index 3d05d9e..b5408d1 100644
 +    // RDNA: m = 1..16 take the multi-row GEMV / gfx12 WMMA16 path (rocm/quant/exl3_gemv_multirow_rdna.cu), in and out of graph
      // capture, ahead of every other path. Half-integer rates go as the pseudo width EXL3_HALF_BITS(K)
 -    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m >= 1 && size_m <= 8
-+    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m >= 1 && size_m <= 16
++    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m >= 1 && size_m <= 32
          && (!half_k || exl3_rocm_half_gemv_enabled()))
      {
          if (exl3_gemv_multirow_try_launch
@@ -402,12 +402,12 @@ index 3d05d9e..b5408d1 100644
 -    if (size_m >= 1 && size_m <= 8 && force_shape_idx <= 0 && force_num_sms <= 0
 +    // RDNA: the plain-launch multi-matrix GEMVs / gfx12 WMMA16 (rocm/quant/exl3_gemv_multirow_rdna.cu, exl3_mgemv_rdna.cu)
 +    // take m = 1..16 ahead of the cooperative kernel, including sliced mode (Attention QKV, GDN QKVZ).
-+    if (size_m >= 1 && size_m <= 16 && force_shape_idx <= 0 && force_num_sms <= 0
++    if (size_m >= 1 && size_m <= 32 && force_shape_idx <= 0 && force_num_sms <= 0
          && (!half_k || exl3_rocm_half_gemv_enabled()))
      {
          if (exl3_mgemv_multirow_try_launch
 diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
-index 1caf94f..c61c9c9 100644
+index 1caf94f..fd6be4a 100644
 --- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
 +++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
 @@ -62,6 +62,7 @@
@@ -423,10 +423,10 @@ index 1caf94f..c61c9c9 100644
  {
      const char* env = std::getenv("EXL3_GEMV_MAX_M");
 -    if (!env) return 8;
-+    if (!env) return 16;
++    if (!env) return 32;
      int v = atoi(env);
 -    return v < 1 ? 1 : (v > 8 ? 8 : v);
-+    return v < 1 ? 1 : (v > 16 ? 16 : v);
++    return v < 1 ? 1 : (v > 32 ? 32 : v);
 +}
 +
 +static inline int exl3_rocm_wmma_min_m()
@@ -438,12 +438,13 @@ index 1caf94f..c61c9c9 100644
  }
  
  // m == 1 goes through this structure too, with a row tile of 1 -- rows read
-@@ -858,6 +867,202 @@ __device__ __forceinline__ void exl3_gemv_mr_zero_epilogue
+@@ -858,6 +867,217 @@ __device__ __forceinline__ void exl3_gemv_mr_zero_epilogue
      }
  }
  
 +// =============================================================================
-+// RDNA4 (gfx12) WMMA 16-row dot core: M = 9..16 (or >= EXL3_ROCM_WMMA_MIN_M)
++// RDNA4 (gfx12) WMMA dot core: M = 9..32 (or >= EXL3_ROCM_WMMA_MIN_M), as G = 1 or 2
++// groups of 16 rows that share one weight decode
 +// =============================================================================
 +// Streams quantized B once per N-tile using the fast tiles decoder, transposes
 +// the 16x16 B tile into gfx12 WmmaFragB via a 512-byte bank-conflict-free
@@ -451,18 +452,18 @@ index 1caf94f..c61c9c9 100644
 +// loads 16 rows of A_had in a single 128-bit load per lane, and issues one
 +// native v_wmma_f32_16x16x16_f16_w32_gfx12 per K-tile.
 +
-+template <int bits, int cb, int U, int T>
++template <int bits, int cb, int U, int T, int G>
 +__device__ __forceinline__ void exl3_wmma16_step
 +(
 +    const char* a_c,
-+    uint32_t& a_lane_off,
++    uint32_t (&a_lane_off)[G],
 +    exl3_g_char* b_c,
 +    const uint32_t b_stride,
 +    uint32_t* off,
 +    const Exl3LanePlan<bits>& lp,
 +    uint32_t* sh_b_u32,
 +    const int lane,
-+    WmmaFragC* accC
++    WmmaFragC* accC              // [T][G]
 +)
 +{
 +#if RDNA_WMMA_GFX12
@@ -470,10 +471,11 @@ index 1caf94f..c61c9c9 100644
 +    constexpr int tile_bytes = Exl3Width<bits>::tile_bytes;
 +    #pragma unroll
 +    for (int i = 0; i < R; ++i) exl3_opaque(off[i]);
-+    exl3_opaque(a_lane_off);
++    #pragma unroll
++    for (int g = 0; g < G; ++g) exl3_opaque(a_lane_off[g]);
 +
 +    uint32_t raw[U][T][R];
-+    WmmaFragA fa[U];
++    WmmaFragA fa[U][G];
 +
 +    #pragma unroll
 +    for (int u = 0; u < U; ++u)
@@ -485,7 +487,9 @@ index 1caf94f..c61c9c9 100644
 +
 +    #pragma unroll
 +    for (int u = 0; u < U; ++u)
-+        fa[u].data = *(const half8_t*) ((const char*) a_c + (size_t) u * 32 + a_lane_off);
++        #pragma unroll
++        for (int g = 0; g < G; ++g)
++            fa[u][g].data = *(const half8_t*) ((const char*) a_c + (size_t) u * 32 + a_lane_off[g]);
 +
 +    #pragma unroll
 +    for (int u = 0; u < U; ++u)
@@ -503,7 +507,9 @@ index 1caf94f..c61c9c9 100644
 +            WmmaFragB fb;
 +            fb.data = ((const half8_t*) sh_b_u32)[lane];
 +            __syncwarp();
-+            rdna_wmma::mma_sync(accC[t], fa[u], fb);
++            #pragma unroll
++            for (int g = 0; g < G; ++g)
++                rdna_wmma::mma_sync(accC[t * G + g], fa[u][g], fb);
 +        }
 +    }
 +#else
@@ -512,7 +518,7 @@ index 1caf94f..c61c9c9 100644
 +#endif
 +}
 +
-+template <int bits, int cb, int WARPS_PER_BLOCK, int T>
++template <int bits, int cb, int WARPS_PER_BLOCK, int T, int G>
 +__device__ __forceinline__ void exl3_gemv_dot_tile_wmma16_splitk
 +(
 +    const int tpb,
@@ -538,9 +544,9 @@ index 1caf94f..c61c9c9 100644
 +    const int kb0 = exl3_uni(warp_id) * chunk;
 +    const int kb1 = kb0 + chunk < num_k_tiles ? kb0 + chunk : num_k_tiles;
 +
-+    WmmaFragC accC[T];
++    WmmaFragC accC[T * G];
 +    #pragma unroll
-+    for (int t = 0; t < T; ++t) accC[t].clear();
++    for (int t = 0; t < T * G; ++t) accC[t].clear();
 +
 +    if (kb0 < kb1)
 +    {
@@ -557,8 +563,13 @@ index 1caf94f..c61c9c9 100644
 +        const int lda_b = exl3_uni(lda) * 2;
 +        const int row_last = exl3_uni(rows_valid) - 1;
 +        const int my_row = lane & 15;
-+        const int my_row_clamped = my_row < row_last ? my_row : row_last;
-+        uint32_t a_lane_off = (uint32_t) my_row_clamped * (uint32_t) lda_b + (uint32_t) ((lane & 16) >> 1) * 2u;
++        uint32_t a_lane_off[G];
++        #pragma unroll
++        for (int g = 0; g < G; ++g)
++        {
++            const int row = my_row + g * 16;
++            a_lane_off[g] = (uint32_t) (row < row_last ? row : row_last) * (uint32_t) lda_b + (uint32_t) ((lane & 16) >> 1) * 2u;
++        }
 +
 +        uint32_t* sh_b_u32 = ((uint32_t*) shared_mem) + warp_id * 128;
 +        constexpr int U = (Exl3Width<bits>::half || bits <= 4) ? 2 : 1;
@@ -570,14 +581,14 @@ index 1caf94f..c61c9c9 100644
 +            {
 +                for (; k + U <= kb1; k += U)
 +                {
-+                    exl3_wmma16_step<bits, cb, U, T>(a_c, a_lane_off, b_c, b_stride, off, lp, sh_b_u32, lane, accC);
++                    exl3_wmma16_step<bits, cb, U, T, G>(a_c, a_lane_off, b_c, b_stride, off, lp, sh_b_u32, lane, accC);
 +                    b_c += (size_t) U * b_stride;
 +                    a_c += U * 32;
 +                }
 +            }
 +            for (; k < kb1; ++k)
 +            {
-+                exl3_wmma16_step<bits, cb, 1, T>(a_c, a_lane_off, b_c, b_stride, off, lp, sh_b_u32, lane, accC);
++                exl3_wmma16_step<bits, cb, 1, T, G>(a_c, a_lane_off, b_c, b_stride, off, lp, sh_b_u32, lane, accC);
 +                b_c += b_stride;
 +                a_c += 32;
 +            }
@@ -588,21 +599,21 @@ index 1caf94f..c61c9c9 100644
 +            {
 +                for (; k + U <= kb1; k += U)
 +                {
-+                    exl3_wmma16_step<bits, cb, U, 1>(a_c, a_lane_off, b_c, b_stride, off, lp, sh_b_u32, lane, accC);
++                    exl3_wmma16_step<bits, cb, U, 1, G>(a_c, a_lane_off, b_c, b_stride, off, lp, sh_b_u32, lane, accC);
 +                    b_c += (size_t) U * b_stride;
 +                    a_c += U * 32;
 +                }
 +            }
 +            for (; k < kb1; ++k)
 +            {
-+                exl3_wmma16_step<bits, cb, 1, 1>(a_c, a_lane_off, b_c, b_stride, off, lp, sh_b_u32, lane, accC);
++                exl3_wmma16_step<bits, cb, 1, 1, G>(a_c, a_lane_off, b_c, b_stride, off, lp, sh_b_u32, lane, accC);
 +                b_c += b_stride;
 +                a_c += 32;
 +            }
 +        }
 +    }
 +
-+    // All warps finished reading sh_b_u32; reuse shared_mem as sh_red[WARPS][T][16][16]
++    // All warps finished reading sh_b_u32; reuse shared_mem as sh_red[WARPS][T][G * 16][16]
 +    __syncthreads();
 +    float* sh_red = (float*) shared_mem;
 +    const int c_row = lane & 15;
@@ -611,10 +622,14 @@ index 1caf94f..c61c9c9 100644
 +    {
 +        if (t < tpb)
 +        {
-+            float* dst = sh_red + ((warp_id * T + t) * 16 + c_row) * 16;
 +            #pragma unroll
-+            for (int i = 0; i < 8; ++i)
-+                dst[rdna_wmma::frag_c_col(lane, i)] = accC[t][i];
++            for (int g = 0; g < G; ++g)
++            {
++                float* dst = sh_red + (((warp_id * T + t) * G + g) * 16 + c_row) * 16;
++                #pragma unroll
++                for (int i = 0; i < 8; ++i)
++                    dst[rdna_wmma::frag_c_col(lane, i)] = accC[t * G + g][i];
++            }
 +        }
 +    }
 +    __syncthreads();
@@ -626,13 +641,13 @@ index 1caf94f..c61c9c9 100644
 +        {
 +            if (t >= tpb) break;
 +            #pragma unroll
-+            for (int r = 0; r < 16; ++r)
++            for (int r = 0; r < G * 16; ++r)
 +            {
 +                float total = 0.0f;
 +                #pragma unroll
 +                for (int w = 0; w < WARPS_PER_BLOCK; ++w)
-+                    total += sh_red[((w * T + t) * 16 + r) * 16 + lane];
-+                out[t * 16 + r] = total;
++                    total += sh_red[((w * T + t) * G * 16 + r) * 16 + lane];
++                out[t * G * 16 + r] = total;
 +            }
 +        }
 +    }
@@ -641,7 +656,7 @@ index 1caf94f..c61c9c9 100644
  // =============================================================================
  // Kernel 2: the split-K GEMV, M rows per warp, fused output epilogue
  // =============================================================================
-@@ -898,15 +1103,25 @@ __device__ __forceinline__ void exl3_gemv_mr_body
+@@ -898,15 +1118,25 @@ __device__ __forceinline__ void exl3_gemv_mr_body
      // tile's rows keep the one-tile chain and reduction order
      constexpr int T = EXL3_GEMV_TILES_TMAX;
      float acc[T * M];
@@ -654,9 +669,9 @@ index 1caf94f..c61c9c9 100644
 -        },
 -        rows_valid
 -    );
-+    if constexpr (M == 16)
++    if constexpr (M >= 16)
 +    {
-+        exl3_gemv_dot_tile_wmma16_splitk<bits, cb, WARPS_PER_BLOCK, T>
++        exl3_gemv_dot_tile_wmma16_splitk<bits, cb, WARPS_PER_BLOCK, T, M / 16>
 +        (
 +            tpb, A, lda, B, size_k, n_tiles_j, tile_n, warp_id, lane, shared_mem, acc, rows_valid
 +        );
@@ -676,15 +691,16 @@ index 1caf94f..c61c9c9 100644
      if (warp_id != 0) return;
      if constexpr (M == 1)
      {
-@@ -1130,6 +1345,7 @@ void exl3_gemv_mr_dot_conv1d
+@@ -1130,6 +1360,8 @@ void exl3_gemv_mr_dot_conv1d
  
  static inline int exl3_gemv_mr_row_tile(int size_m)
  {
++    if (size_m > 16) return 32;
 +    if (size_m >= exl3_rocm_wmma_min_m()) return 16;
      return size_m <= 1 ? 1 : (size_m <= 2 ? 2 : (size_m <= 4 ? 4 : 8));
  }
  
-@@ -1154,10 +1370,11 @@ static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
+@@ -1154,10 +1386,12 @@ static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
      }
  #define LAUNCH_MR_W(bits_val, codebook, warps_val, kernel_name, ...) \
      switch (m_tile) { \
@@ -697,6 +713,7 @@ index 1caf94f..c61c9c9 100644
 +        case 4:  LAUNCH_MR_M(bits_val, codebook, warps_val, 4,  kernel_name, __VA_ARGS__) break; \
 +        case 8:  LAUNCH_MR_M(bits_val, codebook, warps_val, 8,  kernel_name, __VA_ARGS__) break; \
 +        case 16: LAUNCH_MR_M(bits_val, codebook, warps_val, 16, kernel_name, __VA_ARGS__) break; \
++        case 32: LAUNCH_MR_M(bits_val, codebook, warps_val, 32, kernel_name, __VA_ARGS__) break; \
      }
  #define LAUNCH_MR_CB(bits_val, codebook, kernel_name, ...) \
      switch (warps) { \
