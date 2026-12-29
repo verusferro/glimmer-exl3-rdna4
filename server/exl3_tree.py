@@ -355,7 +355,8 @@ class TreeSpecRunner:
                 "cache": self.cache,
                 "cache_seqlens": cs,
                 "recurrent_states": [self._rs_target],
-                "pinned_staging": True,
+                # No pinned_staging here: it reuses one host buffer per shape, and chunks are queued without
+                # a sync, so the next chunk could overwrite embeddings the GPU has not copied yet
             }
             pf_params.update(self.draft_model.draft_verifier_params)
             self.model.prefill(chunk, pf_params)
