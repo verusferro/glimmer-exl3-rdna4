@@ -349,6 +349,8 @@ class TreeSpecRunner:
         stop_ids: set[int] | None = None,
         stop_strings: list[str] | None = None,
         seed: int | None = None,
+        cancel_event: Any = None,
+        decode_special_tokens: bool = False,
     ) -> Iterator[dict]:
         """Yield incremental text deltas and a final stats event."""
         if seed is not None:
@@ -387,6 +389,26 @@ class TreeSpecRunner:
         torch.cuda.synchronize()
         t_pf0 = time.perf_counter()
         while past_len < pf_end:
+            if cancel_event is not None and cancel_event.is_set():
+                yield {
+                    "stage": "done",
+                    "eos": True,
+                    "finish_reason": "cancelled",
+                    "prompt_tokens": prompt_len,
+                    "cached_prompt_tokens": cached_prompt_tokens,
+                    "new_tokens": 0,
+                    "time_prefill": time.perf_counter() - t_pf0,
+                    "time_generate": 0.0,
+                    "rounds": 0,
+                    "accepted_draft_tokens": 0,
+                    "mean_acc_len": 0.0,
+                    "ms_per_step": 0.0,
+                    "tokens_per_second": 0.0,
+                    "prefill_per_second": 0.0,
+                    "text": "",
+                    "token_ids": [],
+                }
+                return
             c_end = min(pf_end, past_len + self.chunk_size)
             c_len = c_end - past_len
             chunk = ids_cpu[:, past_len:c_end]
@@ -445,6 +467,9 @@ class TreeSpecRunner:
         # Incremental decode loop
         t_gen0 = time.perf_counter()
         while len(generated) < max_new_tokens:
+            if cancel_event is not None and cancel_event.is_set():
+                finish_reason = "cancelled"
+                break
             bt = self._block_table_for(past_len + max(self.tree_n, self.copy_n) + 32)
             cs = torch.tensor([past_len], dtype=torch.int32)
             t_round0 = time.perf_counter()
@@ -609,7 +634,10 @@ class TreeSpecRunner:
             generated.extend(emit_vis)
             if emit_vis:
                 decode_buf.extend(emit_vis)
-                decoded = self.tokenizer.decode(torch.tensor(decode_buf, dtype=torch.long))
+                decoded = self.tokenizer.decode(
+                    torch.tensor(decode_buf, dtype=torch.long),
+                    decode_special_tokens=decode_special_tokens,
+                )
                 if not hit_stop and decoded.endswith("\ufffd") and len(decode_buf) < 8:
                     delta = ""
                 else:
@@ -637,7 +665,10 @@ class TreeSpecRunner:
                 break
 
         if decode_buf:
-            tail = self.tokenizer.decode(torch.tensor(decode_buf, dtype=torch.long))
+            tail = self.tokenizer.decode(
+                torch.tensor(decode_buf, dtype=torch.long),
+                decode_special_tokens=decode_special_tokens,
+            )
             if tail:
                 prev_text += tail
                 yield {"stage": "streaming", "text": tail}

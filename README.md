@@ -56,13 +56,19 @@ EXL3_LORA=/path/to/peft-adapter EXL3_LORA_SCALE=1.0 ./run-glimmer-exl3.sh
 
 See [run-glimmer-exl3.sh](run-glimmer-exl3.sh) for all env overrides (`EXL3_CTX`, `EXL3_DRAFT_QUANT`, `EXL3_SPARSE_HEAD`, `EXL3_KV_BITS`, `LLAMA_PORT`).
 
+### Server features
+
+- **Tool calls:** returned as OpenAI `tool_calls`, streamed or not. `tool_choice` supports `auto` and `none`; forcing a tool is not supported.
+- **Thinking:** returned separately as `reasoning_content`. Set `reasoning_effort` (`low`, `medium`, `high`, `xhigh`), or `enable_thinking: false` to turn it off. With tools available, the model may still think briefly.
+- **Cancelling:** generation stops when the client disconnects.
+
 ## What's Changed
 
 - `exl3_gemv_multirow_rdna.cu` — RDNA4 WMMA streaming EXL3 kernel (`WARPS=8`) that verifies 16 or 32 tokens per weight decode.
 - `dflash2.cu` — fused HIP `dflash2_build_lattice` kernel (0.83 ms -> 0.05 ms).
 - `attention.cpp` / `triton_paged.py` — native `tree_mask` support for `BC_Attention` (regime 3) and Triton paged attention.
 - `server/exl3_tree.py` — lossless DFlash-2 tree runner with copy windows, multi-turn KV+SWA prefix caching and dynamic `SparseHead` shortlist.
-- `server/exl3-server.py` — single-GPU-worker FastAPI server (avoids cross-thread HIP faults), SSE streaming, and runtime PEFT LoRA loading.
+- `server/exl3-server.py` — single-GPU-worker FastAPI server (avoids cross-thread HIP faults) with SSE streaming, tool calls, separate reasoning, cancellation, and runtime PEFT LoRA loading.
 
 ## Credits
 
